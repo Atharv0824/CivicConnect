@@ -1,0 +1,167 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['ADMIN', 'admin', 'Admin'];
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['SUPER_ADMIN', 'superadmin', 'Super Admin', 'SuperAdmin'];
+    }
+
+    function isManager() {
+      return isAuthenticated()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['ADMIN', 'admin', 'Admin', 'SUPER_ADMIN', 'superadmin', 'Super Admin', 'SuperAdmin'];
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function isAssignedOfficial() {
+      return isAuthenticated()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['PMC_OFFICIAL', 'PMC Official', 'PMC', 'OFFICIAL']
+        && (resource.data.get('assignedOfficialUid', '') == request.auth.uid
+          || resource.data.get('assignedDepartment', '')
+            == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('department', ''));
+    }
+
+    function supportToggle() {
+      let oldIds = resource.data.get('supportedUserIds', []);
+      let newIds = request.resource.data.get('supportedUserIds', []);
+      return isAuthenticated()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['supportedUserIds', 'supportCount'])
+        && newIds is list
+        && request.resource.data.get('supportCount', 0) == newIds.size()
+        && ((newIds.hasAll(oldIds) && newIds.size() == oldIds.size() + 1
+              && request.auth.uid in newIds && !(request.auth.uid in oldIds))
+          || (oldIds.hasAll(newIds) && oldIds.size() == newIds.size() + 1
+              && request.auth.uid in oldIds && !(request.auth.uid in newIds)));
+    }
+
+    function commentCountIncrement() {
+      return isAuthenticated()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount'])
+        && request.resource.data.get('commentCount', 0) == resource.data.get('commentCount', 0) + 1;
+    }
+
+    function ownerComplaintAction() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isAuthenticated() && isOwner(resource.data.ownerId)
+        && changed.hasOnly(['status', 'updatedAt', 'resolvedAt', 'reopenedReason', 'reopenedAt', 'history'])
+        && (changed.hasOnly(['history'])
+          || (request.resource.data.status == 'CLOSED' && resource.data.status == 'RESOLVED')
+          || (request.resource.data.status == 'IN_PROGRESS' && resource.data.status in ['RESOLVED', 'CLOSED'])
+          || (request.resource.data.status == 'REJECTED' && resource.data.status in ['REPORTED', 'UNDER_REVIEW']));
+    }
+
+    function managerComplaintAction() {
+      return isManager()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'updatedAt', 'resolvedAt', 'assignedDepartment',
+          'assignedOfficialUid', 'assignedOfficialName', 'estimatedDays',
+          'resolutionRemarks', 'resolutionImageUrl', 'history'
+        ]);
+    }
+
+    function officialComplaintAction() {
+      return isAssignedOfficial()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'updatedAt', 'resolvedAt', 'resolutionRemarks',
+          'resolutionImageUrl', 'history'
+        ]);
+    }
+
+    function petitionSignatureToggle() {
+      let oldIds = resource.data.get('signedUserIds', []);
+      let newIds = request.resource.data.get('signedUserIds', []);
+      return isAuthenticated()
+        && resource.data.get('status', 'ACTIVE') == 'ACTIVE'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['signedUserIds', 'currentSignatures'])
+        && newIds is list
+        && request.resource.data.get('currentSignatures', 0) == newIds.size()
+        && ((newIds.hasAll(oldIds) && newIds.size() == oldIds.size() + 1
+              && request.auth.uid in newIds && !(request.auth.uid in oldIds))
+          || (oldIds.hasAll(newIds) && oldIds.size() == newIds.size() + 1
+              && request.auth.uid in oldIds && !(request.auth.uid in newIds)));
+    }
+
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isManager();
+      allow create: if isAuthenticated()
+        && ((isOwner(uid) && request.resource.data.get('role', '') in ['CITIZEN', 'citizen', 'Citizen'])
+          || (request.resource.data.uid == uid
+            && ((isSuperAdmin() && request.resource.data.get('role', '') in ['PMC_OFFICIAL', 'ADMIN', 'SUPER_ADMIN'])
+              || (isAdmin() && request.resource.data.get('role', '') == 'PMC_OFFICIAL'))));
+      allow update: if isSuperAdmin()
+        || (isAdmin()
+          && resource.data.get('role', '') in ['CITIZEN', 'PMC_OFFICIAL']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'updatedAt']))
+        || (isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'phone', 'ward', 'updatedAt', 'fcmTokens']));
+      allow delete: if false;
+      match /fcmTokens/{tokenId} {
+        allow read, write: if isOwner(uid);
+      }
+    }
+
+    match /complaints/{complaintId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.status == 'REPORTED'
+        && request.resource.data.get('supportCount', 0) == 0
+        && request.resource.data.get('commentCount', 0) == 0
+        && request.resource.data.get('supportedUserIds', []) == [];
+      allow update: if managerComplaintAction() || officialComplaintAction()
+        || ownerComplaintAction() || supportToggle() || commentCountIncrement();
+      allow delete: if false;
+
+      match /comments/{commentId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/complaints/$(complaintId))
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.complaintId == complaintId
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 2000;
+        allow update, delete: if false;
+      }
+    }
+
+    match /petitions/{petitionId} {
+      allow read: if isAuthenticated();
+      allow create, delete: if isManager();
+      allow update: if isManager() || petitionSignatureToggle();
+    }
+
+    match /notifications/{notifId} {
+      allow read: if isAuthenticated()
+        && (resource.data.get('userId', '') == request.auth.uid || isManager());
+      allow update: if isOwner(resource.data.get('userId', ''))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'read'])
+        && (request.resource.data.get('isRead', false) == true
+          || request.resource.data.get('read', false) == true);
+      allow create, delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isManager();
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}

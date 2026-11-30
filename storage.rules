@@ -1,0 +1,33 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /complaints/{ownerUid}/{complaintId}/{filename} {
+      function complaint() {
+        return firestore.get(
+          /databases/(default)/documents/complaints/$(complaintId)
+        ).data;
+      }
+      function role() {
+        return firestore.get(
+          /databases/(default)/documents/users/$(request.auth.uid)
+        ).data.get('role', '');
+      }
+
+      allow read: if request.auth != null
+        && (request.auth.uid == ownerUid
+          || complaint().get('ownerId', '') == request.auth.uid
+          || role() in ['ADMIN', 'SUPER_ADMIN', 'admin', 'superadmin', 'Admin', 'Super Admin', 'SuperAdmin']
+          || (role() in ['PMC_OFFICIAL', 'PMC Official', 'PMC', 'OFFICIAL']
+            && (complaint().get('assignedOfficialUid', '') == request.auth.uid
+              || complaint().get('assignedDepartment', '')
+                == firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('department', ''))));
+
+      allow write: if request.auth != null
+        && request.auth.uid == ownerUid
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|gif)');
+    }
+  }
+}
